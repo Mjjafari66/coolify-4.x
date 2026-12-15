@@ -57,6 +57,7 @@ it('blocks host takeover settings', function (string $service) {
     'devices' => '    devices: ["/dev/sda:/dev/sda"]',
     'sysctls' => '    sysctls: {net.ipv4.ip_forward: 1}',
     'security_opt' => '    security_opt: ["apparmor:unconfined"]',
+    'security_opt seccomp' => '    security_opt: ["no-new-privileges:true", "seccomp:unconfined"]',
     'cgroup_parent' => '    cgroup_parent: /',
     'runtime' => '    runtime: runc',
     'oom_score_adj' => '    oom_score_adj: -1000',
@@ -85,6 +86,16 @@ it('blocks host takeover settings', function (string $service) {
     'coolify label' => '    labels: ["coolify.applicationId=1"]',
     'interpolated label' => '    labels: ["${L}=x"]',
     'deploy device' => "    deploy: {resources: {reservations: {devices: [{capabilities: [gpu]}]}}}",
+]);
+
+it('allows settings that only give up privileges (emperor-leather, 2026-12-11)', function (string $service) {
+    $compose = "services:\n  x:\n    image: alpine\n{$service}\n";
+    expect(composeSecurityViolations($compose))->toBe([]);
+})->with([
+    'cap_drop all' => '    cap_drop: [ALL]',
+    'no-new-privileges' => '    security_opt: ["no-new-privileges:true"]',
+    'no-new-privileges bare' => '    security_opt: [no-new-privileges]',
+    'both' => "    cap_drop: [ALL]\n    security_opt: [\"no-new-privileges=true\"]",
 ]);
 
 it('blocks top-level escapes', function (string $yaml) {

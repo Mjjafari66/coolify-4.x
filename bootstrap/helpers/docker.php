@@ -757,12 +757,27 @@ function composeServiceViolations(string $name, array $service, array $declaredN
         'cpus', 'cpu_shares', 'cpu_quota', 'cpu_period', 'shm_size', 'ulimits', 'pids_limit',
         'networks', 'extra_hosts', 'dns', 'dns_search', 'platform', 'pull_policy', 'secrets', 'configs',
         'profiles', 'scale', 'volumes_from', 'attach', 'annotations', 'develop',
+        // Hardening only: dropping capabilities never adds any (emperor-leather, 2026-12-11).
+        'cap_drop',
     ];
     $v = [];
     $at = "service `{$name}`";
     foreach (array_keys($service) as $key) {
+        if ($key === 'security_opt') {
+            continue; // checked by value below
+        }
         if (! in_array($key, $allowed, true) && ! str_starts_with((string) $key, 'x-')) {
             $v[] = "{$at}: `{$key}` is not allowed";
+        }
+    }
+
+    // security_opt only to give up privileges: `no-new-privileges`. Anything
+    // else (apparmor/seccomp unconfined, label:disable) loosens the sandbox.
+    if (array_key_exists('security_opt', $service)) {
+        foreach ((array) $service['security_opt'] as $opt) {
+            if (! in_array(strtolower(trim((string) $opt)), ['no-new-privileges', 'no-new-privileges:true', 'no-new-privileges=true'], true)) {
+                $v[] = "{$at}: `security_opt` may only set no-new-privileges";
+            }
         }
     }
 
