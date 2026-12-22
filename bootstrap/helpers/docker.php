@@ -1994,6 +1994,60 @@ function weblinesAptMirrorHosts(?callable $resolve = null): array
 }
 
 /**
+ * Weblines: the RUN line that sends apk to the mirror's Alpine cache. Alpine
+ * images fetch over https (https://dl-cdn.alpinelinux.org/alpine/... and, from
+ * 3.25, https://cdn.alpinelinux.org/...), so the --add-host trick used for
+ * Debian can't reach them; the build rewrites /etc/apk/repositories instead.
+ * bale-server (2026-12-18): `apk add ffmpeg` over a slow international link
+ * ran past the 60-minute deploy limit; the mirror answers a cached index in
+ * 0.1 s and falls back to Arvan's mirror in Iran. Null when the mirror is
+ * off or WEBLINES_ALPINE_MIRROR=off.
+ */
+function weblinesAlpineMirrorRun(): ?string
+{
+    $flag = getenv('WEBLINES_ALPINE_MIRROR');
+    if (is_string($flag) && strtolower(trim($flag)) === 'off') {
+        return null;
+    }
+    $pip = weblinesBuildMirrorEnv()['PIP_INDEX_URL'] ?? null;
+    if (! $pip) {
+        return null;
+    }
+    $base = rtrim(str_replace('/pypi/simple/', '', $pip), '/');
+
+    // Never fails the build: no repositories file, a non-root USER or no sed all leave it as it was.
+    return "RUN [ ! -w /etc/apk/repositories ] || sed -i -E 's#https?://(dl-cdn\\.alpinelinux\\.org/alpine|cdn\\.alpinelinux\\.org)/#{$base}/alpine/#' /etc/apk/repositories || true";
+}
+
+/**
+ * Weblines: `$run` (weblinesAlpineMirrorRun) after every FROM whose image is
+ * an Alpine one by name (node:22-alpine, alpine:3.21, python:3.12-alpine).
+ * Stages built FROM another stage or FROM a ${VARIABLE} are left alone, and a
+ * file already carrying the line is not changed again.
+ */
+function weblinesAddAlpineMirror(string $dockerfile, ?string $run): string
+{
+    if ($run === null || str_contains($dockerfile, $run)) {
+        return $dockerfile;
+    }
+    $lines = explode("\n", $dockerfile);
+    $out = [];
+    foreach ($lines as $line) {
+        $out[] = $line;
+        if (! preg_match('/^\s*FROM\s+(?:--\S+\s+)*(\S+)/i', $line, $m)) {
+            continue;
+        }
+        $image = $m[1];
+        if (str_contains($image, '$') || ! preg_match('/(^|[\/:@_.-])alpine([0-9:@_.-]|$)/i', $image)) {
+            continue;
+        }
+        $out[] = $run;
+    }
+
+    return implode("\n", $out);
+}
+
+/**
  * Weblines: the compose form of the build's --add-host flags, so apt-get in a
  * compose service's build also goes through the mirror. Only services with a
  * `build:` section change; a host the service already maps is left as is.

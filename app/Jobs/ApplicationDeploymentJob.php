@@ -580,6 +580,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
 
         $this->generate_build_env_variables();
         $this->add_build_env_variables_to_dockerfile();
+        $this->weblines_alpine_mirror_file($this->workdir.$this->dockerfile_location);
         $this->build_image();
 
         // Save runtime environment variables AFTER the build
@@ -979,6 +980,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
 
         $this->generate_build_env_variables();
         $this->add_build_env_variables_to_dockerfile();
+        $this->weblines_alpine_mirror_file($this->workdir.$this->dockerfile_location);
         $this->build_image();
 
         // Save runtime environment variables AFTER the build
@@ -2307,6 +2309,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         $this->generate_build_env_variables();
         if ($this->application->build_pack === 'dockerfile') {
             $this->add_build_env_variables_to_dockerfile();
+            $this->weblines_alpine_mirror_file($this->workdir.$this->dockerfile_location);
         }
         if ($this->application->build_pack === 'railpack') {
             $this->build_railpack_image();
@@ -4659,11 +4662,70 @@ COPY ./nginx.conf /etc/nginx/conf.d/default.conf");
         }
     }
 
+    /**
+     * Weblines: apk through the mirror (weblinesAddAlpineMirror) for one
+     * Dockerfile in the build's working copy. Best effort: a failure here
+     * leaves the file as it was.
+     */
+    private function weblines_alpine_mirror_file(string $path): void
+    {
+        $run = weblinesAlpineMirrorRun();
+        if ($run === null) {
+            return;
+        }
+        $key = 'weblines_alpine_'.md5($path);
+        $this->execute_remote_command([
+            executeInDocker($this->deployment_uuid, 'cat '.escapeshellarg($path)),
+            'hidden' => true,
+            'save' => $key,
+            'ignore_errors' => true,
+        ]);
+        $current = (string) $this->saved_outputs->get($key);
+        if (trim($current) === '') {
+            return;
+        }
+        $next = weblinesAddAlpineMirror($current, $run);
+        if ($next === $current) {
+            return;
+        }
+        $this->application_deployment_queue->addLogEntry('Alpine packages (apk) are downloaded through the Weblines mirror.');
+        $encoded = base64_encode($next);
+        $this->execute_remote_command([
+            executeInDocker($this->deployment_uuid, "echo '{$encoded}' | base64 -d | tee ".escapeshellarg($path).' > /dev/null'),
+            'hidden' => true,
+            'ignore_errors' => true,
+        ]);
+    }
+
+    /** Weblines: weblines_alpine_mirror_file() for every compose service built from a Dockerfile. */
+    private function weblines_alpine_mirror_compose($composeFile): void
+    {
+        foreach (data_get($composeFile, 'services', []) as $service) {
+            $build = $service['build'] ?? null;
+            if ($build === null) {
+                continue;
+            }
+            $context = is_string($build) ? $build : (string) data_get($build, 'context', '.');
+            $dockerfile = is_array($build) ? (string) data_get($build, 'dockerfile', 'Dockerfile') : 'Dockerfile';
+            if (is_array($build) && isset($build['dockerfile_inline'])) {
+                continue;
+            }
+            $path = rtrim($context, '/').'/'.ltrim($dockerfile, '/');
+            $path = preg_replace('#^\./#', '', $path);
+            $path = ltrim((string) $path, '/');
+            if (str_contains($path, '..')) {
+                continue;
+            }
+            $this->weblines_alpine_mirror_file("{$this->workdir}/{$path}");
+        }
+    }
+
     private function modify_dockerfiles_for_compose($composeFile)
     {
         if ($this->application->build_pack !== 'dockercompose') {
             return;
         }
+        $this->weblines_alpine_mirror_compose($composeFile);
 
         // Skip ARG injection if disabled by user - preserves Docker build cache
         if ($this->application->settings->inject_build_args_to_dockerfile === false) {
