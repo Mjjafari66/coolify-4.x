@@ -2368,13 +2368,15 @@ class ApplicationsController extends Controller
         $this->authorize('update', $application);
 
         $server = $application->destination->server;
-        $allowedFields = ['name', 'description', 'is_static', 'is_spa', 'is_auto_deploy_enabled', 'is_force_https_enabled', 'domains', 'git_repository', 'git_branch', 'git_commit_sha', 'git_mirror_url', 'docker_registry_image_name', 'docker_registry_image_tag', 'build_pack', 'static_image', 'install_command', 'build_command', 'start_command', 'ports_exposes', 'ports_mappings', 'custom_network_aliases', 'base_directory', 'publish_directory', 'health_check_enabled', 'health_check_type', 'health_check_command', 'health_check_path', 'health_check_port', 'health_check_host', 'health_check_method', 'health_check_return_code', 'health_check_scheme', 'health_check_response_text', 'health_check_interval', 'health_check_timeout', 'health_check_retries', 'health_check_start_period', 'limits_memory', 'limits_memory_swap', 'limits_memory_swappiness', 'limits_memory_reservation', 'limits_cpus', 'limits_cpuset', 'limits_cpu_shares', 'custom_labels', 'custom_docker_run_options', 'post_deployment_command', 'post_deployment_command_container', 'pre_deployment_command', 'pre_deployment_command_container', 'watch_paths', 'manual_webhook_secret_github', 'manual_webhook_secret_gitlab', 'manual_webhook_secret_bitbucket', 'manual_webhook_secret_gitea', 'dockerfile', 'dockerfile_location', 'dockerfile_target_build', 'docker_compose_location', 'docker_compose_custom_start_command', 'docker_compose_custom_build_command', 'docker_compose_domains', 'redirect', 'instant_deploy', 'use_build_server', 'custom_nginx_configuration', 'is_http_basic_auth_enabled', 'http_basic_auth_username', 'http_basic_auth_password', 'connect_to_docker_network', 'force_domain_override', 'is_container_label_escape_enabled', 'is_preserve_repository_enabled'];
+        $allowedFields = ['name', 'description', 'is_static', 'is_spa', 'is_auto_deploy_enabled', 'is_force_https_enabled', 'domains', 'git_repository', 'git_branch', 'git_commit_sha', 'git_mirror_url', 'github_app_uuid', 'docker_registry_image_name', 'docker_registry_image_tag', 'build_pack', 'static_image', 'install_command', 'build_command', 'start_command', 'ports_exposes', 'ports_mappings', 'custom_network_aliases', 'base_directory', 'publish_directory', 'health_check_enabled', 'health_check_type', 'health_check_command', 'health_check_path', 'health_check_port', 'health_check_host', 'health_check_method', 'health_check_return_code', 'health_check_scheme', 'health_check_response_text', 'health_check_interval', 'health_check_timeout', 'health_check_retries', 'health_check_start_period', 'limits_memory', 'limits_memory_swap', 'limits_memory_swappiness', 'limits_memory_reservation', 'limits_cpus', 'limits_cpuset', 'limits_cpu_shares', 'custom_labels', 'custom_docker_run_options', 'post_deployment_command', 'post_deployment_command_container', 'pre_deployment_command', 'pre_deployment_command_container', 'watch_paths', 'manual_webhook_secret_github', 'manual_webhook_secret_gitlab', 'manual_webhook_secret_bitbucket', 'manual_webhook_secret_gitea', 'dockerfile', 'dockerfile_location', 'dockerfile_target_build', 'docker_compose_location', 'docker_compose_custom_start_command', 'docker_compose_custom_build_command', 'docker_compose_domains', 'redirect', 'instant_deploy', 'use_build_server', 'custom_nginx_configuration', 'is_http_basic_auth_enabled', 'http_basic_auth_username', 'http_basic_auth_password', 'connect_to_docker_network', 'force_domain_override', 'is_container_label_escape_enabled', 'is_preserve_repository_enabled'];
 
         $validationRules = [
             'name' => 'string|max:255',
             'description' => 'string|nullable',
             // Weblines: the portal's copy of the repo, used when GitHub can't be reached.
             'git_mirror_url' => 'string|nullable|max:500|starts_with:http://,https://',
+            // Weblines: with git_repository, moves the app to this GitHub App ("public" = no login).
+            'github_app_uuid' => 'string|max:255',
             'static_image' => 'string',
             'watch_paths' => 'string|nullable',
             'docker_compose_domains' => 'array|nullable',
@@ -2445,6 +2447,18 @@ class ApplicationsController extends Controller
                 'message' => 'Validation failed.',
                 'errors' => $errors,
             ], 422);
+        }
+
+        // Weblines: an existing app changes its repository or how it is read.
+        $newGithubSource = null;
+        $newRepositoryProjectId = null;
+        if ($request->has('github_app_uuid')) {
+            $resolved = $this->resolveGithubSourceChange($request, $teamId);
+            if ($resolved instanceof JsonResponse) {
+                return $resolved;
+            }
+            [$newGithubSource, $newRepository, $newRepositoryProjectId] = $resolved;
+            $request->merge(['git_repository' => $newRepository]);
         }
 
         if ($request->has('is_http_basic_auth_enabled') && $request->is_http_basic_auth_enabled === true) {
@@ -2670,6 +2684,13 @@ class ApplicationsController extends Controller
             data_set($data, 'docker_compose_domains', json_encode($dockerComposeDomainsJson));
         }
         $application->fill($data);
+        if ($newGithubSource) {
+            $application->source_type = $newGithubSource->getMorphClass();
+            $application->source_id = $newGithubSource->id;
+            $application->repository_project_id = $newRepositoryProjectId;
+            // A deploy key wins over the source (Application::deploymentType).
+            $application->private_key_id = null;
+        }
         if ($application->settings->is_container_label_readonly_enabled && $requestHasDomains && $server->isProxyShouldRun()) {
             $application->custom_labels = str(implode('|coolify|', generateLabelsApplication($application)))->replace('|coolify|', "\n");
         }
@@ -2709,6 +2730,58 @@ class ApplicationsController extends Controller
         return response()->json([
             'uuid' => $application->uuid,
         ]);
+    }
+
+    /**
+     * Weblines: the GitHub source an update asks for, checked before anything is saved.
+     *
+     * @return JsonResponse|array{0: GithubApp, 1: string, 2: int|null} source, owner/repo, GitHub's repository id
+     */
+    private function resolveGithubSourceChange(Request $request, string|int $teamId): JsonResponse|array
+    {
+        $repository = str((string) $request->git_repository)
+            ->replaceMatches('#^https?://(www\.)?github\.com/#i', '')
+            ->trim('/')
+            ->replaceEnd('.git', '')
+            ->toString();
+        if (! preg_match('#^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$#D', $repository)) {
+            return response()->json([
+                'message' => 'Validation failed.',
+                'errors' => ['git_repository' => 'A GitHub repository is required with github_app_uuid.'],
+            ], 422);
+        }
+
+        if ($request->github_app_uuid === 'public') {
+            $public = GithubApp::find(0);
+
+            return $public
+                ? [$public, $repository, null]
+                : response()->json(['message' => 'Github App not found.'], 404);
+        }
+
+        $githubApp = GithubApp::whereTeamId($teamId)
+            ->where('uuid', $request->github_app_uuid)
+            ->where('is_public', false)
+            ->first();
+        if (! $githubApp) {
+            return response()->json(['message' => 'Github App not found.'], 404);
+        }
+        $token = generateGithubInstallationToken($githubApp);
+        if (! $token) {
+            return response()->json(['message' => 'Failed to generate Github App token.'], 400);
+        }
+        $response = Http::GitHub($githubApp->api_url, $token)
+            ->timeout(20)
+            ->retry(3, 200, throw: false)
+            ->get("/repos/{$repository}");
+        if ($response->status() === 404 || $response->status() === 403) {
+            return response()->json(['message' => 'Repository not found or not accessible by the GitHub App.'], 404);
+        }
+        if (! $response->successful()) {
+            return response()->json(['message' => 'Failed to verify repository access.'], 400);
+        }
+
+        return [$githubApp, $repository, data_get($response->json(), 'id')];
     }
 
     #[OA\Get(
