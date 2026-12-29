@@ -491,8 +491,12 @@ function buildHttpHealthcheckShell(string $url, string $method = 'GET'): string
     $escapedUrl = escapeshellarg($url);
     $escapedMethod = escapeshellarg($method);
     $pythonUrl = str_replace("'", "\\'", $url);
+    // Weblines: node:*-slim has none of the three tools, so a healthy app never passed. Node checks
+    // only there; elsewhere a failed check must not pay for one more slow start.
+    $nodeUrl = $pythonUrl;
+    $nodeMethod = preg_match('/^[A-Z]+$/', $method) ? $method : 'GET';
 
-    return "curl -s -X {$escapedMethod} -f {$escapedUrl} > /dev/null 2>&1 || wget -q -O- {$escapedUrl} > /dev/null 2>&1 || python3 -c \"import urllib.request; urllib.request.urlopen('{$pythonUrl}')\" || exit 1";
+    return "curl -s -X {$escapedMethod} -f {$escapedUrl} > /dev/null 2>&1 || wget -q -O- {$escapedUrl} > /dev/null 2>&1 || python3 -c \"import urllib.request; urllib.request.urlopen('{$pythonUrl}')\" || { ( ! command -v curl && ! command -v wget && ! command -v python3 ) > /dev/null 2>&1 && node -e \"fetch('{$nodeUrl}',{method:'{$nodeMethod}',redirect:'manual'}).then(r=>{console.log('HTTP '+r.status);process.exit(r.status<400?0:1)},e=>{console.log(String(e.cause||e));process.exit(1)})\"; } || exit 1";
 }
 
 function normalizeComposeHealthcheck(array $service): array
