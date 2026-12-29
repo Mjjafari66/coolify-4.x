@@ -3986,6 +3986,8 @@ class ApplicationsController extends Controller
             return response()->json(
                 [
                     'message' => $result['message'],
+                    // The deploy that will carry this request, so the caller can follow it.
+                    'deployment_uuid' => $result['deployment_uuid'],
                 ],
                 200
             );

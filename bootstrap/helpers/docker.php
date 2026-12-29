@@ -2019,6 +2019,33 @@ function weblinesAlpineMirrorRun(): ?string
     return "RUN [ ! -w /etc/apk/repositories ] || sed -i -E 's#https?://(dl-cdn\\.alpinelinux\\.org/alpine|cdn\\.alpinelinux\\.org)/#{$base}/alpine/#' /etc/apk/repositories || true";
 }
 
+/** Service, file and container name of the one-off pre-deployment container. */
+const WEBLINES_PREDEPLOY_SERVICE = 'weblines-predeploy';
+
+/**
+ * Weblines: compose file of the one-off container that runs an app's
+ * pre-deployment command: the app's own image, variables, network, volumes and
+ * limits, without what belongs to the serving container only. Its labels go
+ * first of all: with them the proxy would send visitors to this container and
+ * the status sync would count it as the app. A fixed IP is still held by the
+ * old container.
+ */
+function weblinesPreDeployCompose(string $composeYaml, string $command): string
+{
+    $compose = Yaml::parse($composeYaml);
+    $service = array_values($compose['services'])[0];
+    foreach (['container_name', 'restart', 'ports', 'expose', 'healthcheck', 'command'] as $key) {
+        unset($service[$key]);
+    }
+    $service['networks'] = array_keys($compose['networks']);
+    $service['labels'] = ['coolify.managed=true'];
+    // Compose interpolates $; the command's own $VARS belong to the container's shell.
+    $service['entrypoint'] = ['sh', '-c', escapeDollarSign(str_replace(["\r\n", "\r", "\n"], ' ', $command))];
+    $compose['services'] = [WEBLINES_PREDEPLOY_SERVICE => $service];
+
+    return Yaml::dump($compose, 10);
+}
+
 /**
  * Weblines: `$run` (weblinesAlpineMirrorRun) after every FROM whose image is
  * an Alpine one by name (node:22-alpine, alpine:3.21, python:3.12-alpine).

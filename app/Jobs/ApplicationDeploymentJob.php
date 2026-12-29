@@ -2148,6 +2148,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                     $this->write_deployment_configurations();
                     $this->server = $this->mainServer;
                 }
+                $this->run_pre_deployment_command_in_new_image();
                 if (count($this->application->ports_mappings_array) > 0 || (bool) $this->application->settings->is_consistent_container_name_enabled || str($this->application->settings->custom_internal_name)->isNotEmpty() || $this->pull_request_id !== 0 || str($this->application->custom_docker_run_options)->contains('--ip') || str($this->application->custom_docker_run_options)->contains('--ip6')) {
                     $this->application_deployment_queue->addLogEntry('----------------------------------------');
                     if (count($this->application->ports_mappings_array) > 0) {
@@ -2394,7 +2395,10 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 'command' => executeInDocker($this->deployment_uuid, "mkdir -p {$this->basedir}"),
             ],
         );
-        $this->run_pre_deployment_command();
+        // Every other app runs it later, in the new image (run_pre_deployment_command_in_new_image).
+        if ($this->pre_deployment_command_needs_running_container()) {
+            $this->run_pre_deployment_command();
+        }
     }
 
     private function restart_builder_container_with_actual_commit()
@@ -5025,6 +5029,71 @@ COPY ./nginx.conf /etc/nginx/conf.d/default.conf");
         return null;
     }
 
+    /**
+     * Compose apps (many services, their databases among them) and swarm keep
+     * the upstream way: docker exec in the container that is running now.
+     */
+    private function pre_deployment_command_needs_running_container(): bool
+    {
+        return $this->application->build_pack === 'dockercompose' || $this->mainServer->isSwarm();
+    }
+
+    /**
+     * Weblines: the pre-deployment command in a one-off container of the image
+     * just built, with the variables being deployed, before the old container
+     * is touched. Upstream ran it in the old container, so a new migration
+     * never ran and a corrected DATABASE_URL never arrived: every deploy
+     * failed until the command was removed (2026-12-29).
+     */
+    private function run_pre_deployment_command_in_new_image(): void
+    {
+        // A restart of the same image is not a deploy: a broken command must not keep a stopped app down.
+        // (Dockerfile apps restart by a full deploy, maybe with new code, so there it runs.)
+        if (blank($this->application->pre_deployment_command) || $this->restart_only || $this->pre_deployment_command_needs_running_container()) {
+            return;
+        }
+        $this->checkForCancellation();
+
+        $dir = $this->use_build_server ? $this->configuration_dir : $this->workdir;
+        $file = "{$dir}/".WEBLINES_PREDEPLOY_SERVICE.'.yaml';
+        $compose = "docker compose --project-name {$this->application->uuid} --project-directory {$dir} -f {$file}";
+        $name = $this->pre_deployment_container_name();
+        $yaml = base64_encode(weblinesPreDeployCompose($this->docker_compose, $this->application->pre_deployment_command));
+        $run = fn (string $command) => $this->use_build_server ? $command : executeInDocker($this->deployment_uuid, $command);
+
+        $this->application_deployment_queue->addLogEntry('----------------------------------------');
+        $this->application_deployment_queue->addLogEntry('Running the pre-deployment command in the new version.');
+        $this->execute_remote_command(
+            [$run("touch {$dir}/.env"), 'hidden' => true],
+            [$run("echo '{$yaml}' | base64 -d | tee {$file} > /dev/null"), 'hidden' => true],
+        );
+        if ($this->application->build_pack === 'dockerimage') {
+            $this->execute_remote_command([$run("{$compose} pull --quiet"), 'hidden' => true]);
+        }
+        try {
+            $this->execute_remote_command(
+                [$run("{$compose} run --rm --no-deps -T --name {$name} ".WEBLINES_PREDEPLOY_SERVICE), 'hidden' => true],
+            );
+        } catch (Exception $e) {
+            $this->remove_pre_deployment_container();
+            $this->checkForCancellation();
+            throw new DeploymentException('The pre-deployment command failed, so the new version was not started: '.$e->getMessage(), $e->getCode(), $e);
+        }
+        $this->application_deployment_queue->addLogEntry('Pre-deployment command finished.');
+    }
+
+    private function pre_deployment_container_name(): string
+    {
+        return WEBLINES_PREDEPLOY_SERVICE."-{$this->deployment_uuid}";
+    }
+
+    private function remove_pre_deployment_container(): void
+    {
+        $this->execute_remote_command(
+            ["docker rm -f {$this->pre_deployment_container_name()} >/dev/null 2>&1", 'hidden' => true, 'ignore_errors' => true]
+        );
+    }
+
     private function run_pre_deployment_command()
     {
         if (empty($this->application->pre_deployment_command)) {
@@ -5289,6 +5358,10 @@ COPY ./nginx.conf /etc/nginx/conf.d/default.conf");
         $this->application_deployment_queue->addLogEntry('========================================', 'stderr');
 
         if ($this->application->build_pack !== 'dockercompose') {
+            // A timed out or cancelled deploy never reached its own cleanup.
+            if (filled($this->application->pre_deployment_command)) {
+                $this->remove_pre_deployment_container();
+            }
             $code = $exception->getCode();
             if ($code !== 69420) {
                 // 69420 means failed to push the image to the registry, so we don't need to remove the new version as it is the currently running one
