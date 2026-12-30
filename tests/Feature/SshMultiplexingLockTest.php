@@ -86,13 +86,15 @@ it('refreshes an expired master before reuse', function () {
 
     Process::fake([
         '*-O check*' => Process::result(exitCode: 0),
-        '*-O exit*' => Process::result(exitCode: 0),
+        '*-O stop*' => Process::result(exitCode: 0),
         '*-fN *' => Process::result(exitCode: 0),
     ]);
 
     expect(SshMultiplexingHelper::ensureMultiplexedConnection($server))->toBeTrue();
 
-    Process::assertRan(fn ($process) => str_contains($process->command, 'ssh -O exit'));
+    Process::assertRan(fn ($process) => str_contains($process->command, 'ssh -O stop'));
+    // exit would cut a build that still runs over the old connection.
+    Process::assertNotRan(fn ($process) => str_contains($process->command, 'ssh -O exit'));
     Process::assertRan(fn ($process) => str_contains($process->command, 'ssh -fN '));
 });
 

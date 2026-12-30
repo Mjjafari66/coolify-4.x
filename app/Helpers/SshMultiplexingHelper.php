@@ -92,9 +92,16 @@ class SshMultiplexingHelper
         return true;
     }
 
+    /**
+     * Retire the shared connection. "stop" and not "exit": exit cuts every
+     * command still running over the connection, so a refresh in the middle of a
+     * build failed that build with exit code 255. After "stop" the socket is gone
+     * and new commands open a new connection, while the old one ends by itself
+     * when its last command is done (Weblines).
+     */
     public static function removeMuxFile(Server $server): void
     {
-        Process::run(self::muxControlCommand($server, 'exit'));
+        Process::run(self::muxControlCommand($server, 'stop'));
         self::clearConnectionMetadata($server);
     }
 
